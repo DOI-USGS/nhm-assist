@@ -121,6 +121,63 @@ INTENDED_EDITS = [
     poi_list = [p for p in poi_list if p in available]
 """,
     ),
+    # Data-quality flags: when sf_efc.nc carries the discharge_qual bitmask,
+    # estimated days (including ice-affected) are overlaid as black circles on
+    # the observation line; otherwise one warning says how to re-pull the data.
+    # (Applied after the lock edit above, so these match its output.)
+    (
+        """    _figure_lock = Lock()
+""",
+        """    _figure_lock = Lock()
+
+    has_qual = "discharge_qual" in xr_streamflow.data_vars
+    if has_qual:
+        attrs = xr_streamflow["discharge_qual"].attrs
+        masks = [int(m) for m in np.atleast_1d(attrs.get("flag_masks", [1, 2, 4, 8]))]
+        meanings = str(attrs.get("flag_meanings", "estimated provisional ice_affected revised")).split()
+        estimated_bit = dict(zip(meanings, masks)).get("estimated", 1)
+    else:
+        print(
+            "make_obs_plot_files: sf_efc.nc has no data-quality flags (discharge_qual), so the "
+            "gage plots show discharge only. To color observations by data quality, delete "
+            "sf_efc.nc, waterdata_cache.nc and owrd_cache.nc in notebook_output_files/nc_files, "
+            "and the existing *_streamflow_obs.txt plot files, then rerun this notebook."
+        )
+""",
+    ),
+    (
+        """                    "time": "Date",
+                },
+            )
+""",
+        """                    "time": "Date",
+                },
+            )
+            fig.update_traces(name="Observed", showlegend=True)
+
+            if has_qual and "discharge_qual" in ds_sub_df:
+                q = ds_sub_df["discharge_qual"].fillna(0).astype(int)
+                sel = ((q & estimated_bit) > 0) & ds_sub_df["discharge"].notna()
+                if sel.any():
+                    fig.add_scatter(
+                        x=ds_sub_df.loc[sel, "time"],
+                        y=ds_sub_df.loc[sel, "discharge"],
+                        mode="markers",
+                        marker=dict(color="black", size=3, symbol="circle"),
+                        name=f"Estimated ({int(sel.sum())} d)",
+                    )
+""",
+    ),
+    (
+        """            showlegend=True,
+            font=dict(family="Arial", size=10, color="#7f7f7f"),
+""",
+        """            showlegend=True,
+            legend=dict(orientation="h", yanchor="top", y=-0.3, x=0, font=dict(size=9)),
+            margin=dict(l=50, r=10, t=40, b=80),
+            font=dict(family="Arial", size=10, color="#7f7f7f"),
+""",
+    ),
 ]
 
 
