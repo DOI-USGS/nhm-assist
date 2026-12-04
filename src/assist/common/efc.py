@@ -161,6 +161,13 @@ def compute_high_low(df):
         prior_day = cday - 1
 
         if ts_q.iloc[cday] >= 0.0:
+            if has_gap and cday + 1 >= numdays:
+                # The record's last day is the first valid day after a gap: there is
+                # no next day to compare against, so classify it on its own.
+                high_low[cday] = 2 if ts_q.iloc[cday] > median_q else 1
+                has_gap = False
+                continue
+
             if has_gap:
                 # Initialize the first two valid days to a low flow
                 high_low[cday] = 1
