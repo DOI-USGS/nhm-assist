@@ -93,6 +93,80 @@ def _ensure_usgs_pat_stripped():
         os.environ["API_USGS_PAT"] = os.environ["API_USGS_PAT"].strip()
 
 
+# Per-day data-quality bitmask, carried as the int8 variable `discharge_qual` from
+# each agency retrieval into sf_efc.nc. 0 means no flag (or the agency reports none).
+# Downstream steps (e.g. PEST notebook 01) decide what to exclude.
+QUAL_ESTIMATED = 1
+QUAL_PROVISIONAL = 2
+QUAL_ICE = 4
+QUAL_REVISED = 8
+QUAL_ATTRS = {
+    "long_name": "Daily discharge data-quality flags (bitmask)",
+    "flag_masks": [QUAL_ESTIMATED, QUAL_PROVISIONAL, QUAL_ICE, QUAL_REVISED],
+    "flag_meanings": "estimated provisional ice_affected revised",
+    "comment": (
+        "USGS: qualifier ESTIMATED/ICE, approval_status Provisional. "
+        "OWRD: estimated, revised, published_status Provisional/Preliminary/Raw. "
+        "Ice-affected days also carry the estimated bit. 0 = no flag or not reported (ECY, BOR)."
+    ),
+}
+
+
+def _qualifier_tokens(value) -> set:
+    """Normalize a WaterData qualifier (list, tuple, array, str or None) to upper-case tokens."""
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        items = value.replace("|", ",").split(",")
+    else:
+        try:
+            items = list(value)
+        except TypeError:
+            items = [value]
+    return {str(v).strip().upper() for v in items if v is not None and str(v).strip() and str(v) != "nan"}
+
+
+def _waterdata_qual_flags(qualifier: pd.Series, approval_status: pd.Series) -> np.ndarray:
+    """Bitmask from WaterData `qualifier` (list per day) and `approval_status`."""
+    tokens = qualifier.map(_qualifier_tokens)
+    flags = np.zeros(len(qualifier), dtype=np.int8)
+    ice = tokens.map(lambda t: "ICE" in t).to_numpy(bool)
+    est = tokens.map(lambda t: "ESTIMATED" in t).to_numpy(bool) | ice
+    prov = approval_status.fillna("").astype(str).str.strip().str.lower().eq("provisional").to_numpy(bool)
+    flags[est] |= QUAL_ESTIMATED
+    flags[prov] |= QUAL_PROVISIONAL
+    flags[ice] |= QUAL_ICE
+    return flags
+
+
+def _owrd_qual_flags(df: pd.DataFrame) -> np.ndarray:
+    """Bitmask from OWRD `estimated`, `revised` and `published_status` columns."""
+    n = len(df)
+    col = lambda c: df[c].fillna("").astype(str).str.strip().str.lower() if c in df else pd.Series([""] * n, index=df.index)
+    flags = np.zeros(n, dtype=np.int8)
+    flags[col("estimated").eq("estimated").to_numpy(bool)] |= QUAL_ESTIMATED
+    flags[col("published_status").isin(["provisional", "preliminary", "raw"]).to_numpy(bool)] |= QUAL_PROVISIONAL
+    flags[col("revised").eq("revised").to_numpy(bool)] |= QUAL_REVISED
+    return flags
+
+
+def _finalize_qual_var(ds: xr.Dataset) -> None:
+    """Make `discharge_qual` int8 with 0 for absent days, and set its attrs/encoding."""
+    if "discharge_qual" not in ds:
+        return
+    ds["discharge_qual"] = ds["discharge_qual"].fillna(0).astype(np.int8)
+    ds["discharge_qual"].attrs = dict(QUAL_ATTRS)
+    ds["discharge_qual"].encoding = {"dtype": "i1", "_FillValue": None}
+
+
+def _warn_if_cache_lacks_qual(df: pd.DataFrame, cache_file) -> None:
+    if "discharge_qual" not in df.columns:
+        con.print(
+            f"[yellow]{cache_file.name} predates data-quality flags; its days are treated as "
+            f"unflagged. Delete it to re-download with flags.[/yellow]"
+        )
+
+
 def owrd_scraper(station_nbr, start_date, end_date):
     """
     Acquires daily streamflow data from Oregon Water Resources Department (OWRD).
@@ -140,23 +214,25 @@ def owrd_scraper(station_nbr, start_date, end_date):
     # Read in the csv file taking care to set the data types exactly. This is important for stability and functionality.
     # This should be done everytime the databases are read into this and future notebooks!
 
+    # published_status / estimated / revised are kept for the data-quality flags
+    # (see _owrd_qual_flags); download_date is dropped in create_OR_sf_df.
     col_names = [
         "station_nbr",
         "record_date",
         "mean_daily_flow_cfs",
-        #'published_status',
-        #'estimated',
-        #'revised',
-        #'download_date',
+        "published_status",
+        "estimated",
+        "revised",
+        "download_date",
     ]
     col_types = [
         np.str_,
         np.str_,
         float,
-        # np.str_,
-        # np.str_,
-        # float,
-        # np.str_,
+        np.str_,
+        np.str_,
+        np.str_,
+        np.str_,
     ]
     cols = dict(
         zip(col_names, col_types)
@@ -228,6 +304,7 @@ def create_OR_sf_df(*,root_dir, control_file_name, model_dir, output_netcdf_file
             with xr.open_dataset(owrd_cache_file) as owrd_ds:
                 owrd_df = owrd_ds.to_dataframe()
             print("Cached copy of OWRD data exists. To re-download the data, remove the cache file.")
+            _warn_if_cache_lacks_qual(owrd_df, owrd_cache_file)
         else:
             print("Retrieving all available streamflow observations from OWRD database for gages in the gages file.")
             owrd_df_list = []
@@ -265,6 +342,7 @@ def create_OR_sf_df(*,root_dir, control_file_name, model_dir, output_netcdf_file
                 owrd_df.rename(columns=field_map, inplace=True)
                 dtype_map = {"poi_gage_id": str, "time": "datetime64[ns]"}
                 owrd_df = owrd_df.astype(dtype_map)
+                owrd_df["discharge_qual"] = _owrd_qual_flags(owrd_df)
                 drop_cols = ["download_date", "estimated", "revised", "published_status"]
                 owrd_df.drop(columns=[col for col in drop_cols if col in owrd_df.columns], inplace=True)
                 owrd_df["agency_id"] = "OWRD"
@@ -272,6 +350,7 @@ def create_OR_sf_df(*,root_dir, control_file_name, model_dir, output_netcdf_file
 
                 # Write to NetCDF
                 owrd_ds = xr.Dataset.from_dataframe(owrd_df)
+                _finalize_qual_var(owrd_ds)
                 owrd_ds["discharge"].attrs = {"units": "ft3 s-1", "long_name": "discharge"}
                 owrd_ds["poi_gage_id"].attrs = {"role": "timeseries_id", "long_name": "Point-of-Interest ID", "_Encoding": "ascii"}
                 owrd_ds["agency_id"].attrs = {"_Encoding": "ascii"}
@@ -285,7 +364,7 @@ def create_OR_sf_df(*,root_dir, control_file_name, model_dir, output_netcdf_file
                 owrd_ds["agency_id"].encoding.update({"dtype": "S5", "char_dim_name": "agency_nchars"})
                 var_encoding = dict(_FillValue=netCDF4.default_fillvals.get("f4"))
                 for cvar in owrd_ds.data_vars:
-                    if cvar != "agency_id":
+                    if cvar not in ("agency_id", "discharge_qual"):
                         owrd_ds[cvar].encoding.update(var_encoding)
                 owrd_ds.attrs = {"Description": "Streamflow data for PRMS", "FeatureType": "timeSeries"}
 
@@ -863,6 +942,7 @@ def create_waterdata_sf_df(
                 "To re-download, remove the cache file."
             )
             del waterdata_ds
+        _warn_if_cache_lacks_qual(waterdata_df, waterdata_cache_file)
         return waterdata_df
 
     waterdata_start = pd.to_datetime(str(control.start_time)).strftime("%Y-%m-%d")
@@ -940,6 +1020,10 @@ def create_waterdata_sf_df(
         waterdata_raw_df["value"], errors="coerce"
     )
     waterdata_raw_df["agency_id"] = "USGS"
+    waterdata_raw_df["discharge_qual"] = _waterdata_qual_flags(
+        waterdata_raw_df["qualifier"] if "qualifier" in waterdata_raw_df else pd.Series([None] * len(waterdata_raw_df)),
+        waterdata_raw_df["approval_status"] if "approval_status" in waterdata_raw_df else pd.Series([""] * len(waterdata_raw_df)),
+    )
 
     # De-dupe in case multiple rows exist per site/time
     waterdata_raw_df = (
@@ -976,11 +1060,12 @@ def create_waterdata_sf_df(
 
     # Final index + xarray write
     waterdata_df = waterdata_raw_df[
-        ["poi_gage_id", "time", "discharge", "agency_id"]
+        ["poi_gage_id", "time", "discharge", "agency_id", "discharge_qual"]
     ].copy()
     waterdata_df.set_index(["poi_gage_id", "time"], inplace=True)
 
     waterdata_ds = xr.Dataset.from_dataframe(waterdata_df)
+    _finalize_qual_var(waterdata_ds)
 
     # attrs/encodings
     waterdata_ds["discharge"].attrs = {"units": "ft3 s-1", "long_name": "discharge"}
@@ -1008,7 +1093,7 @@ def create_waterdata_sf_df(
 
     var_encoding = dict(_FillValue=netCDF4.default_fillvals.get("f4"))
     for cvar in waterdata_ds.data_vars:
-        if cvar not in ["agency_id"]:
+        if cvar not in ["agency_id", "discharge_qual"]:
             waterdata_ds[cvar].encoding.update(var_encoding)
 
     waterdata_ds.attrs = {
@@ -1108,6 +1193,11 @@ def create_sf_efc_df(
             streamflow_df = pd.concat([streamflow_df, bor_df])
             streamflow_df = streamflow_df[~streamflow_df.index.duplicated(keep="last")]
 
+        # Data-quality bitmask: sources without flags (ECY, BOR, pre-flag caches) -> 0.
+        if "discharge_qual" not in streamflow_df.columns:
+            streamflow_df["discharge_qual"] = 0
+        streamflow_df["discharge_qual"] = streamflow_df["discharge_qual"].fillna(0).astype(np.int8)
+
         # Ensure gages_df is indexed by poi_gage_id to match streamflow_df
         gages_for_xr = gages_df.copy()
         if "poi_gage_id" in gages_for_xr.columns:
@@ -1192,6 +1282,7 @@ def create_sf_efc_df(
         xr_streamflow["poi_agency"].encoding.update(
             {"dtype": "S5", "char_dim_name": "mro_nchars", "_FillValue": ""}
         )
+        _finalize_qual_var(xr_streamflow)
         # Add fill values to the data variables
         var_encoding = dict(_FillValue=netCDF4.default_fillvals.get("f4"))
 
@@ -1199,6 +1290,7 @@ def create_sf_efc_df(
             if xr_streamflow[cvar].dtype != object and cvar not in [
                 "latitude",
                 "longitude",
+                "discharge_qual",
             ]:
                 xr_streamflow[cvar].encoding.update(var_encoding)
 
