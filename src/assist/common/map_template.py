@@ -2143,7 +2143,9 @@ def make_hf_map(
 
     fmi_poi_marker_cluster.add_to(m2)
     fmi_poi_marker_cluster_label.add_to(m2)
-    
+
+    add_dams_layer(m2, resolved_model_dir)
+
     plugins.Fullscreen(position="topleft").add_to(m2)
     folium.LayerControl(collapsed=True, position="bottomright").add_to(m2)
 
@@ -2589,6 +2591,7 @@ def make_streamflow_map(
     HW_basins=None,
     output_netcdf_filename,
     fabric_version="1.1",
+    model_dir=None,
 ):
     """
     Creates a map of the NHM subdomain model hydrofabric elements and displays monthly Kling-Gupta efficiency (KGE) values for parameter file gages.
@@ -2741,6 +2744,10 @@ def make_streamflow_map(
     )
     marker_cluster.add_to(m)
     marker_cluster_label_poi.add_to(m)
+
+    # sf_efc.nc lives at <model_dir>/notebook_output_files/nc_files/sf_efc.nc
+    add_dams_layer(m, model_dir if model_dir is not None
+                   else pl.Path(output_netcdf_filename).resolve().parents[2])
 
     plugins.Fullscreen(position="topleft").add_to(m)
     folium.LayerControl(collapsed=True, position="bottomright", autoZIndex=True).add_to(
@@ -3710,3 +3717,119 @@ def make_polygon_icon(num_sides, radius, color, fill_opacity, circumscribe=False
         icon_size=(size, size),
         icon_anchor=(size / 2, size / 2),
     )
+
+
+# --------------------------------------------------------------------------- dams layer
+DAM_COLORS = {"active": "#1f3a93", "removed": "#ff7f0e"}
+DAMS_LAYER_NAME = "Dams"
+
+
+def make_dam_icon(status, years_known=True, width=16, height=11):
+    """Trapezoid marker (wider at the base). Hollow when the years are unknown."""
+    color = DAM_COLORS.get(status, "#555555")
+    inset = width * 0.28
+    pts = f"1,{height - 1} {width - 1},{height - 1} {width - 1 - inset},1 {1 + inset},1"
+    fill = color if years_known else "none"
+    stroke = "black" if years_known else color
+    svg = (
+        f'<svg width="{width}" height="{height}" xmlns="http://www.w3.org/2000/svg">'
+        f'<polygon points="{pts}" fill="{fill}" stroke="{stroke}" stroke-width="1.5"/></svg>'
+    )
+    return folium.DivIcon(html=svg, icon_size=(width, height), icon_anchor=(width / 2, height / 2))
+
+
+def _dam_popup_html(row):
+    from html import escape
+
+    def fmt(v, unit=""):
+        if v is None or (isinstance(v, float) and np.isnan(v)) or v == "":
+            return "unknown"
+        if isinstance(v, (int, float, np.floating)):
+            return f"{v:,.0f}{unit}"
+        return escape(str(v))
+
+    lines = [
+        f"<b>{escape(str(row.get('name') or 'Unnamed dam'))}</b>",
+        f"Status: {escape(str(row.get('status', '')))}",
+        f"Years active: {escape(str(row.get('years_active', '')))}",
+        f"River: {fmt(row.get('river'))}",
+        f"Height: {fmt(row.get('height_ft'), ' ft')}",
+        f"Storage: {fmt(row.get('storage_acft'), ' acre-ft')}",
+        f"Purpose: {fmt(row.get('purpose'))}",
+    ]
+    if row.get("hazard"):
+        lines.append(f"Hazard potential: {escape(str(row['hazard']))}")
+    if row.get("nid_id"):
+        lines.append(f"NID ID: {escape(str(row['nid_id']))}")
+    src = {"NID": "National Inventory of Dams",
+           "USGS_DRSD": "USGS Dam Removal Science Database",
+           "AmericanRivers": "American Rivers Dam Removal Database",
+           "AmericanRivers+USGS_DRSD": "American Rivers Dam Removal Database; "
+                                       "USGS Dam Removal Science Database"}.get(row.get("source"), row.get("source"))
+    lines.append(f"Source: {escape(str(src))}")
+    url = str(row.get("url") or "")
+    if url.startswith("http"):
+        lines.append(f'<a href="{escape(url)}" target="_blank">More information</a>')
+    return "<br>".join(lines)
+
+
+_DAMS_LEGEND_HTML = """
+<div id="dams-legend" style="display:none; position:fixed; bottom:30px; left:3.3in; z-index:9999;
+     background:white; border:2px solid grey; border-radius:5px; padding:6px 8px;
+     font-family:Arial; font-size:12px; line-height:18px;">
+  <b>Dams</b><br>
+  <svg width="16" height="11"><polygon points="1,10 15,10 10.5,1 5.5,1" fill="#1f3a93" stroke="black" stroke-width="1.5"/></svg>
+  Active (NID)<br>
+  <svg width="16" height="11"><polygon points="1,10 15,10 10.5,1 5.5,1" fill="#ff7f0e" stroke="black" stroke-width="1.5"/></svg>
+  Removed<br>
+  <svg width="16" height="11"><polygon points="1,10 15,10 10.5,1 5.5,1" fill="none" stroke="#1f3a93" stroke-width="1.5"/></svg>
+  Year built unknown
+</div>
+"""
+
+
+def _add_dams_legend(m):
+    """Legend box, shown only while the Dams layer is switched on."""
+    from branca.element import MacroElement, Template
+
+    m.get_root().html.add_child(Element(_DAMS_LEGEND_HTML))
+    toggle = MacroElement()
+    toggle._template = Template(
+        "{% macro script(this, kwargs) %}"
+        "{{ this._parent.get_name() }}.on('overlayadd', function(e) {"
+        f"  if (e.name === '{DAMS_LAYER_NAME}') document.getElementById('dams-legend').style.display = 'block';"
+        "});"
+        "{{ this._parent.get_name() }}.on('overlayremove', function(e) {"
+        f"  if (e.name === '{DAMS_LAYER_NAME}') document.getElementById('dams-legend').style.display = 'none';"
+        "});"
+        "{% endmacro %}"
+    )
+    m.add_child(toggle)
+
+
+def add_dams_layer(m, model_dir):
+    """Add the toggleable Dams layer (off by default) from <model_dir>/GIS/dams.gpkg."""
+    from assist.common.dams import read_dams_gpkg
+
+    if model_dir is None:
+        return None
+    dams = read_dams_gpkg(model_dir)
+    if dams is None:
+        con.print(
+            "No dams file at GIS/dams.gpkg; the map has no Dams layer. "
+            "Run the dams step in notebook 1 to build it."
+        )
+        return None
+    group = folium.FeatureGroup(name=DAMS_LAYER_NAME, show=False)
+    for _, row in dams.iterrows():
+        if row.geometry is None or row.geometry.is_empty:
+            continue
+        folium.Marker(
+            location=[row.geometry.y, row.geometry.x],
+            icon=make_dam_icon(row["status"], years_known=not pd.isna(row["year_built"])),
+            popup=folium.Popup(_dam_popup_html(row), max_width=320),
+            tooltip=str(row["name"] or "Dam"),
+        ).add_to(group)
+    group.add_to(m)
+    _add_dams_legend(m)
+    return group

@@ -450,4 +450,15 @@ make_obs_plot_files(
     Folium_maps_dir=config["Folium_maps_dir"],
 )
 
+# %% [markdown]
+# # Retrieve dams in the model domain
+# The cell below builds `GIS/dams.gpkg` in the model folder for the "Dams" layer on the notebook 2 and notebook 6 maps. Existing dams come from the U.S. Army Corps of Engineers [National Inventory of Dams](https://nid.sec.usace.army.mil) (NID), filtered to NID's inclusion criteria (high or significant hazard potential, or at least 25 ft tall with more than 15 acre-ft of storage, or at least 50 acre-ft of storage and more than 6 ft tall). Removed dams come from the [American Rivers Dam Removal Database](https://doi.org/10.6084/m9.figshare.5234068), the national list of U.S. dam removals, with added detail from the [USGS Dam Removal Science Database](https://doi.org/10.5066/P9IGEC9G) where the two link. Removals without coordinates in American Rivers cannot be mapped. Cite American Rivers if you use these data.
+#
+# The file is built once and reused. **To rebuild it, delete `GIS/dams.gpkg` in the model folder** and rerun this cell.
+
+# %%
+from assist.common.dams import create_dams_gpkg
+
+create_dams_gpkg(root_dir=root_dir, model_dir=config["model_dir"], hru_gdf=hru_gdf)
+
 # %%
