@@ -222,7 +222,7 @@ dataretrieval = ">=1.2"
 [tool.pixi.tasks.setup]
 cmd = "python -m assist.workspace.cli setup"
 default-environment = "default"
-description = "End-user entry point: interactive menu to pick a workspace, create projects, copy/import models, set the active model, and generate notebooks. Prints how to open Jupyter; does not launch it."
+description = "End-user entry point: interactive menu to pick a workspace, create projects, copy/import models, set the active model, and generate notebooks. Option 12 launches JupyterLab in the current project."
 
 # --- Notebook generation ------------------------------------------------
 [tool.pixi.tasks.dev-mode]

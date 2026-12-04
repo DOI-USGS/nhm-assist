@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import shlex
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -489,6 +491,39 @@ def action_show_notebook_location(
     return notebook_dir
 
 
+def build_jupyter_lab_command(project_dir: Path) -> list[str]:
+    """JupyterLab from this pixi environment, rooted at the project folder."""
+    return [sys.executable, "-m", "jupyter", "lab", f"--notebook-dir={project_dir}"]
+
+
+def action_launch_jupyter_lab(
+    state: SetupState,
+    *,
+    print_func=print,
+    run_func=subprocess.run,
+) -> Path | None:
+    """Run JupyterLab in the current project folder; return to the menu when it stops."""
+    if not require_current_project(state, print_func=print_func):
+        return None
+
+    workspace_root = require_workspace_root(state)
+    if nhm_notebooks_need_generation(state):
+        print_func("Generating NHM notebooks first…")
+        generate_nhm_notebooks(state, print_func=print_func)
+
+    project_dir = bridge.get_project_dir(workspace_root, state.current_project)
+    print_func("")
+    print_func(f"Starting JupyterLab in {project_dir}")
+    print_func("Pick a kernel from this project's pixi environment; run 0_workspace_setup first.")
+    print_func("Press Ctrl+C here (twice if asked) to stop JupyterLab and return to this menu.")
+    try:
+        run_func(build_jupyter_lab_command(project_dir), cwd=str(project_dir), check=False)
+    except KeyboardInterrupt:
+        pass
+    print_func("JupyterLab stopped.")
+    return project_dir
+
+
 def action_show_current_setup(
     state: SetupState,
     *,
@@ -602,6 +637,7 @@ def print_main_menu(state: SetupState, *, print_func=print) -> None:
     print_func("  9. Show current setup")
     print_func(" 10. Set USGS WaterData API key")
     print_func(" 11. Repair editor settings for this project")
+    print_func(" 12. Launch JupyterLab in this project")
     print_func("  0. Exit")
 
 
@@ -634,7 +670,7 @@ def run_setup(
 
         while True:
             print_main_menu(state, print_func=print_func)
-            choice = prompt_menu_choice(11, input_func=input_func, print_func=print_func)
+            choice = prompt_menu_choice(12, input_func=input_func, print_func=print_func)
 
             if choice == 0:
                 print_func("Exiting setup.")
@@ -693,6 +729,8 @@ def run_setup(
                     )
                 elif choice == 11:
                     action_repair_editor_settings(state, print_func=print_func)
+                elif choice == 12:
+                    action_launch_jupyter_lab(state, print_func=print_func)
             except (FileNotFoundError, NotADirectoryError, ValueError, OSError) as exc:
                 print_func(f"Error: {exc}")
     except KeyboardInterrupt:

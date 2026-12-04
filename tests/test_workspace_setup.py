@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -507,6 +508,7 @@ class WorkspaceSetupTests(unittest.TestCase):
         self.assertIn("8. Generate NHM notebooks", text)
         self.assertIn("9. Show current setup", text)
         self.assertIn("10. Set USGS WaterData API key", text)
+        self.assertIn("12. Launch JupyterLab in this project", text)
         self.assertIn("0. Exit", text)
         self.assertLess(text.index("Guided setup"), text.index("More options"))
         self.assertLess(
@@ -537,11 +539,58 @@ class WorkspaceSetupTests(unittest.TestCase):
             8: "action_generate_nhm_notebooks",
             9: "action_show_current_setup",
             10: "action_set_api_key",
+            11: "action_repair_editor_settings",
+            12: "action_launch_jupyter_lab",
         }
         for choice, action_name in cases.items():
             with self.subTest(choice=choice):
                 mock_action = self._run_setup_once(choice, action_name)
                 mock_action.assert_called_once()
+
+
+class LaunchJupyterLabActionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.workspace_root = Path(self._tmpdir.name).resolve() / "workspace"
+        service.create_project(self.workspace_root, "Project_A")
+        self.state = setup.SetupState(
+            repo_root=Path(self._tmpdir.name).resolve() / "repo",
+            workspace_root=self.workspace_root,
+            current_project="Project_A",
+        )
+
+    def test_runs_jupyter_lab_from_this_env_in_the_project_folder(self):
+        calls = []
+        with patch.object(setup, "nhm_notebooks_need_generation", return_value=False):
+            result = setup.action_launch_jupyter_lab(
+                self.state,
+                print_func=lambda *_: None,
+                run_func=lambda cmd, **kw: calls.append((cmd, kw)),
+            )
+        project_dir = self.workspace_root / "Project_A"
+        self.assertEqual(result, project_dir)
+        cmd, kw = calls[0]
+        self.assertEqual(cmd[:4], [sys.executable, "-m", "jupyter", "lab"])
+        self.assertIn(f"--notebook-dir={project_dir}", cmd)
+        self.assertEqual(kw["cwd"], str(project_dir))
+
+    def test_ctrl_c_returns_to_menu(self):
+        def interrupted(*_a, **_k):
+            raise KeyboardInterrupt
+        lines = []
+        with patch.object(setup, "nhm_notebooks_need_generation", return_value=False):
+            setup.action_launch_jupyter_lab(self.state, print_func=lines.append, run_func=interrupted)
+        self.assertIn("JupyterLab stopped.", lines)
+
+    def test_requires_a_project(self):
+        self.state.current_project = None
+        calls = []
+        result = setup.action_launch_jupyter_lab(
+            self.state, print_func=lambda *_: None, run_func=lambda *a, **k: calls.append(a)
+        )
+        self.assertIsNone(result)
+        self.assertEqual(calls, [])
 
 
 class NotebookLocationActionTests(unittest.TestCase):
