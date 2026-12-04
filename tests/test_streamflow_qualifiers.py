@@ -78,6 +78,46 @@ def test_finalize_qual_var_roundtrip(tmp_path):
         assert int(back["discharge_qual"].sel(poi_gage_id="01014000", time="2000-01-02")) == E | I
 
 
+def _tiny_streamflow(with_qual):
+    t = pd.date_range("2000-01-01", periods=10, freq="D")
+    ds = xr.Dataset(
+        {"discharge": (("poi_gage_id", "time"), np.arange(10, dtype=float)[None, :] + 1)},
+        coords={"poi_gage_id": ["01014000"], "time": t},
+    )
+    if with_qual:
+        q = np.zeros((1, 10), dtype=np.int8)
+        q[0, 2:4] = E | I     # ice-affected
+        q[0, 5] = E           # estimated
+        q[0, 8:] = P          # provisional
+        ds["discharge_qual"] = (("poi_gage_id", "time"), q)
+        ds["discharge_qual"].attrs = dict(sf.QUAL_ATTRS)
+    return ds
+
+
+def test_obs_plot_colors_flagged_days(tmp_path):
+    from assist.common.assist_utilities import make_obs_plot_files
+
+    make_obs_plot_files(start_date="2000-01-01", end_date="2000-01-10",
+                        gages_df=pd.DataFrame(index=pd.Index(["01014000"], name="poi_gage_id")),
+                        xr_streamflow=_tiny_streamflow(True), Folium_maps_dir=tmp_path, max_workers=1)
+    html = (tmp_path / "01014000_streamflow_obs.txt").read_text()
+    # ice-affected days carry the estimated bit, so 2 ice + 1 estimated = 3
+    assert "Estimated (3 d)" in html
+    assert "Provisional" not in html
+    assert "Ice-affected" not in html
+
+
+def test_obs_plot_warns_without_flags(tmp_path, capsys):
+    from assist.common.assist_utilities import make_obs_plot_files
+
+    make_obs_plot_files(start_date="2000-01-01", end_date="2000-01-10",
+                        gages_df=pd.DataFrame(index=pd.Index(["01014000"], name="poi_gage_id")),
+                        xr_streamflow=_tiny_streamflow(False), Folium_maps_dir=tmp_path, max_workers=1)
+    assert "no data-quality flags" in capsys.readouterr().out
+    html = (tmp_path / "01014000_streamflow_obs.txt").read_text()
+    assert "Estimated" not in html
+
+
 @pytest.mark.skipif(os.environ.get("NHM_ASSIST_NETWORK_TESTS") != "1",
                     reason="set NHM_ASSIST_NETWORK_TESTS=1 to query the WaterData API")
 def test_live_waterdata_zigzag_estimated_count():

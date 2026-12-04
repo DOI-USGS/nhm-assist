@@ -715,6 +715,23 @@ def make_obs_plot_files(*, start_date, end_date, gages_df, xr_streamflow, Folium
     # serialising just this step keeps the parallelism that matters.
     _figure_lock = Lock()
 
+    # Per-day data-quality flags (discharge_qual bitmask, written by
+    # sf_data_retrieval). Estimated days (which include ice-affected days) are
+    # marked with black circles on the usual blue observation line.
+    has_qual = "discharge_qual" in xr_streamflow.data_vars
+    if has_qual:
+        attrs = xr_streamflow["discharge_qual"].attrs
+        masks = [int(m) for m in np.atleast_1d(attrs.get("flag_masks", [1, 2, 4, 8]))]
+        meanings = str(attrs.get("flag_meanings", "estimated provisional ice_affected revised")).split()
+        estimated_bit = dict(zip(meanings, masks)).get("estimated", 1)
+    else:
+        print(
+            "make_obs_plot_files: sf_efc.nc has no data-quality flags (discharge_qual), so the "
+            "gage plots show discharge only. To color observations by data quality, delete "
+            "sf_efc.nc, waterdata_cache.nc and owrd_cache.nc in notebook_output_files/nc_files, "
+            "and the existing *_streamflow_obs.txt plot files, then rerun this notebook."
+        )
+
     def _make_single_plot(cpoi):
         obs_plot_file = Folium_maps_dir / f"{cpoi}_streamflow_obs.txt"
         if obs_plot_file.exists():
@@ -735,12 +752,27 @@ def make_obs_plot_files(*, start_date, end_date, gages_df, xr_streamflow, Folium
                     "time": "Date",
                 },
             )
+            fig.update_traces(name="Observed", showlegend=True)
+
+            if has_qual and "discharge_qual" in ds_sub_df:
+                q = ds_sub_df["discharge_qual"].fillna(0).astype(int)
+                sel = ((q & estimated_bit) > 0) & ds_sub_df["discharge"].notna()
+                if sel.any():
+                    fig.add_scatter(
+                        x=ds_sub_df.loc[sel, "time"],
+                        y=ds_sub_df.loc[sel, "discharge"],
+                        mode="markers",
+                        marker=dict(color="black", size=3, symbol="circle"),
+                        name=f"Estimated ({int(sel.sum())} d)",
+                    )
 
         fig.update_layout(
             title_text=f"{cpoi} daily streamflow observations",
             width=500,
             height=300,
             showlegend=True,
+            legend=dict(orientation="h", yanchor="top", y=-0.3, x=0, font=dict(size=9)),
+            margin=dict(l=50, r=10, t=40, b=80),
             font=dict(family="Arial", size=10, color="#7f7f7f"),
             paper_bgcolor="linen",
             plot_bgcolor="white",
